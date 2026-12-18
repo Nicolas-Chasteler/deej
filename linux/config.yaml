@@ -16,7 +16,13 @@ slider_mapping:
   2:
     - spotify
     - sendspin
-  3: discord
+  # discord-phoenix = the rewritten Discord client. Its playback stream is
+  # PipeWire-native and carries no application.process.binary of its own, so
+  # deej names it after the owning client's binary. discord stays for the old
+  # client.
+  3:
+    - discord
+    - discord-phoenix
   4: deej.unmapped
 
 # buttons share the same index space as sliders - they're just extra channels on
