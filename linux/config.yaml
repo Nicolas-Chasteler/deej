@@ -10,6 +10,7 @@ slider_mapping:
   0: master
   1:
     - firefox
+    - ardia
     - jellyfinmediaplayer
   # sendspin = the Music Assistant player (~/.config/systemd/user/sendspin.service
   # sets its PipeWire process.binary to "sendspin"; the real one is python3.14).
