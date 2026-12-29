@@ -456,7 +456,7 @@ func (m *sessionMap) handleSliderMoveEvent(event SliderMoveEvent) {
 			}
 
 			// iterate all matching sessions and adjust the volume of each one.
-			// no read-before-write: a value read back through PulseAudio or wpctl
+			// no read-before-write: a value read back through PulseAudio
 			// is rounded, so it never compared equal and only cost a round trip
 			for _, session := range sessions {
 				if err := session.SetVolume(event.PercentValue); err != nil {

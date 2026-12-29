@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
-	"strings"
 
 	"github.com/jfreymuth/pulse/proto"
 	"go.uber.org/zap"
@@ -117,27 +116,26 @@ func (sf *paSessionFinder) GetAllSessions() ([]Session, error) {
 	}
 
 	// enumerate sink inputs and add sessions along the way
-	if err := sf.enumerateAndAddSessions(&sessions); err != nil {
+	unnamed, err := sf.enumerateAndAddSessions(&sessions)
+	if err != nil {
 		sf.logger.Warnw("Failed to enumerate audio sessions", "error", err)
 		return nil, fmt.Errorf("enumerate audio sessions: %w", err)
 	}
 
-	// the process names already found via PulseAudio, so the PipeWire pass
-	// doesn't add a second session for the same app
-	pulseNames := make(map[string]bool)
-	for _, s := range sessions {
-		pulseNames[s.Key()] = true
-	}
-
-	// enumerate native PipeWire sessions (apps that bypass PulseAudio entirely)
-	if err := sf.enumeratePipeWireSessions(&sessions, pulseNames); err != nil {
+	// native PipeWire apps show up as sink inputs too, just without a process
+	// name, so ask PipeWire who the leftovers belong to
+	if err := sf.enumeratePipeWireSessions(&sessions, unnamed); err != nil {
 		sf.logger.Warnw("Failed to enumerate PipeWire sessions (non-fatal)", "error", err)
 	}
 
 	return sessions, nil
 }
 
-func (sf *paSessionFinder) enumeratePipeWireSessions(sessions *[]Session, pulseNames map[string]bool) error {
+func (sf *paSessionFinder) enumeratePipeWireSessions(sessions *[]Session, unnamed map[uint32]byte) error {
+	if len(unnamed) == 0 {
+		return nil
+	}
+
 	out, err := exec.Command("pw-dump").Output()
 	if err != nil {
 		return fmt.Errorf("run pw-dump: %w", err)
@@ -147,6 +145,33 @@ func (sf *paSessionFinder) enumeratePipeWireSessions(sessions *[]Session, pulseN
 	if err := json.Unmarshal(out, &nodes); err != nil {
 		return fmt.Errorf("parse pw-dump output: %w", err)
 	}
+
+	for index, name := range pipeWireStreamNames(nodes) {
+
+		// not a leftover: PulseAudio named it already, or it opened after the
+		// sink inputs were listed, in which case its own event triggers a refresh
+		channels, ok := unnamed[index]
+		if !ok {
+			continue
+		}
+
+		sf.logger.Debugw("Found PipeWire-native audio session", "name", name, "sinkInputIndex", index)
+
+		*sessions = append(*sessions, newPASession(sf.sessionLogger, sf.client, index, channels, name))
+	}
+
+	return nil
+}
+
+// pipeWireStreamNames maps the sink input index of every playback stream to the
+// name of the app that owns it.
+//
+// The index is the node's object.serial, which is what pipewire-pulse uses for
+// sink inputs. Never control a stream by its node id: ids are recycled at once,
+// so when an app's beep ends and it starts recording, the recording can get the
+// beep's id - and the watchdog then writes the slider's volume to the mic.
+// Serials aren't reused, and SetSinkInputVolume only accepts playback streams.
+func pipeWireStreamNames(nodes []pwDumpNode) map[uint32]string {
 
 	// pass 1: build a clientID → process name map from PipeWire Client objects.
 	// the app name lives on the Client, not on the stream Node itself.
@@ -167,8 +192,8 @@ func (sf *paSessionFinder) enumeratePipeWireSessions(sessions *[]Session, pulseN
 		}
 	}
 
-	// pass 2: find audio output stream Nodes and resolve their name via client.id.
-	// only stream Nodes (not Clients) support wpctl volume control.
+	// pass 2: find audio output stream Nodes and resolve their name via client.id
+	streamNames := make(map[uint32]string)
 	for _, node := range nodes {
 		if node.Type != "PipeWire:Interface:Node" {
 			continue
@@ -176,39 +201,27 @@ func (sf *paSessionFinder) enumeratePipeWireSessions(sessions *[]Session, pulseN
 
 		props := node.Info.Props
 
-		mclass, _ := props["media.class"].(string)
-		if mclass != "Stream/Output/Audio" {
+		if mclass, _ := props["media.class"].(string); mclass != "Stream/Output/Audio" {
+			continue
+		}
+
+		serial, ok := props["object.serial"].(float64)
+		if !ok {
 			continue
 		}
 
 		// link the stream node back to its owning client to get the app name
-		clientIDFloat, ok := props["client.id"].(float64)
-		if !ok {
-			continue
-		}
-		clientID := uint32(clientIDFloat)
-
-		name, ok := clientNames[clientID]
+		clientID, ok := props["client.id"].(float64)
 		if !ok {
 			continue
 		}
 
-		nameLower := strings.ToLower(name)
-
-		// skip anything already handled by PulseAudio. an app with several native
-		// streams gets a session for each - they share a key, like any other
-		// multi-stream app, so one slider drives them all
-		if pulseNames[nameLower] {
-			continue
+		if name, ok := clientNames[uint32(clientID)]; ok {
+			streamNames[uint32(serial)] = name
 		}
-
-		sf.logger.Debugw("Found PipeWire-native audio session", "name", name, "nodeID", node.ID)
-
-		newSession := newPipewireSession(sf.sessionLogger, node.ID, name)
-		*sessions = append(*sessions, newSession)
 	}
 
-	return nil
+	return streamNames
 }
 
 func (sf *paSessionFinder) NewSessionChannel() <-chan struct{} {
@@ -230,22 +243,24 @@ func (sf *paSessionFinder) Release() error {
 	return nil
 }
 
-func (sf *paSessionFinder) enumerateAndAddSessions(sessions *[]Session) error {
+// enumerateAndAddSessions adds a session for every sink input that carries a
+// process name, and returns the channel count of those that don't, by index
+func (sf *paSessionFinder) enumerateAndAddSessions(sessions *[]Session) (map[uint32]byte, error) {
 	request := proto.GetSinkInputInfoList{}
 	reply := proto.GetSinkInputInfoListReply{}
 
 	if err := sf.client.Request(&request, &reply); err != nil {
 		sf.logger.Warnw("Failed to get sink input list", "error", err)
-		return fmt.Errorf("get sink input list: %w", err)
+		return nil, fmt.Errorf("get sink input list: %w", err)
 	}
+
+	unnamed := make(map[uint32]byte)
 
 	for _, info := range reply {
 		name, ok := info.Properties["application.process.binary"]
 
 		if !ok {
-			sf.logger.Warnw("Failed to get sink input's process name",
-				"sinkInputIndex", info.SinkInputIndex)
-
+			unnamed[info.SinkInputIndex] = info.Channels
 			continue
 		}
 
@@ -257,5 +272,5 @@ func (sf *paSessionFinder) enumerateAndAddSessions(sessions *[]Session) error {
 
 	}
 
-	return nil
+	return unnamed, nil
 }

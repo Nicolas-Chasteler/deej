@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -387,80 +385,4 @@ func parseChannelVolumes(volumes proto.ChannelVolumes) float32 {
 	}
 
 	return float32(level) / float32(len(volumes)) / float32(maxVolume)
-}
-
-// pipewireSession controls the volume of a native PipeWire audio stream
-// via wpctl, for apps that bypass PulseAudio entirely (e.g. newer Spotify).
-type pipewireSession struct {
-	baseSession
-	nodeID uint32
-
-	// set when wpctl can't find or control our node, meaning the stream ended.
-	// node ids are recycled, so a dead session also mustn't keep writing to
-	// whatever picks up its id next - the watchdog skips stale sessions
-	stale atomic.Bool
-}
-
-func newPipewireSession(logger *zap.SugaredLogger, nodeID uint32, processName string) *pipewireSession {
-	s := &pipewireSession{
-		nodeID: nodeID,
-	}
-
-	s.name = processName
-	s.humanReadableDesc = processName
-	s.logger = logger.Named(fmt.Sprintf("pipewire.%s", strings.ToLower(processName)))
-	s.logger.Debugw(sessionCreationLogMessage, "session", s)
-
-	return s
-}
-
-func (s *pipewireSession) GetVolume() float32 {
-
-	// wpctl exits 0 and prints "Node not found" for a missing node, so the
-	// output not parsing is the signal, not the exit code
-	out, err := exec.Command("wpctl", "get-volume", fmt.Sprintf("%d", s.nodeID)).Output()
-
-	var vol float32
-	if err == nil {
-		_, err = fmt.Sscanf(strings.TrimSpace(string(out)), "Volume: %f", &vol)
-	}
-
-	if err != nil {
-		if !s.stale.Swap(true) {
-			s.logger.Debugw("PipeWire node is gone, marking session stale",
-				"output", strings.TrimSpace(string(out)),
-				"error", err)
-		}
-
-		return 0
-	}
-
-	s.stale.Store(false)
-
-	return vol
-}
-
-// Stale reports that this session's node no longer exists
-func (s *pipewireSession) Stale() bool {
-	return s.stale.Load()
-}
-
-func (s *pipewireSession) SetVolume(v float32) error {
-	s.logger.Debugw("Adjusting PipeWire session volume", "to", fmt.Sprintf("%.2f", v))
-
-	if err := exec.Command("wpctl", "set-volume", fmt.Sprintf("%d", s.nodeID), fmt.Sprintf("%.4f", v)).Run(); err != nil {
-		s.stale.Store(true)
-		s.logger.Warnw("Failed to set PipeWire session volume", "error", err, "volume", v)
-		return fmt.Errorf("set pipewire volume: %w", err)
-	}
-
-	return nil
-}
-
-func (s *pipewireSession) Release() {
-	s.logger.Debug("Releasing PipeWire audio session")
-}
-
-func (s *pipewireSession) String() string {
-	return fmt.Sprintf(sessionStringFormat, s.humanReadableDesc)
 }
